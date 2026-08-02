@@ -158,12 +158,18 @@ function workingTreeSmokeHost(extensionsDir: string): ExtensionHost {
   const host = mockExtensions();
   host.smokeTest = async (name: string) => {
     const manifestPath = join(extensionsDir, name, "manifest.json");
-    if (!existsSync(manifestPath)) return { ok: false, error: "manifest missing" };
+    if (!existsSync(manifestPath))
+      return { ok: false, error: "manifest missing", classification: "permanent" as const };
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
       config?: { url?: string };
     };
     const url = manifest.config?.url ?? "";
-    if (!url) return { ok: false, error: "manifest.config.url is empty" };
+    if (!url)
+      return {
+        ok: false,
+        error: "manifest.config.url is empty",
+        classification: "permanent" as const,
+      };
     return { ok: true };
   };
   return host;

@@ -33,18 +33,24 @@ import type { Scheduler } from "../scheduler/index.ts";
 import { checkTool } from "../permissions/index.ts";
 import { checkToolInvariants } from "../boot/invariants.ts";
 import type { AgentScope } from "../store/schema.ts";
-import type { ExtensionExecutor } from "./executor.ts";
+import type { ExtensionExecutor, StagedExtension } from "./executor.ts";
 import { createLegacyExecutor, stagingRootFor } from "./executor-legacy.ts";
+import { classifyFailure, type FailureClass } from "./failure.ts";
 import type {
   CallToolOptions,
   ExtensionApi,
   ExtensionCatalogProse,
+  ExtensionStatus,
   LoadedExtension,
   Manifest,
   TaskRegistration,
   ToolDef,
   TriggerDef,
 } from "./types.ts";
+
+/** Cap on a single smoke gate. Long enough for a real login probe over a
+ *  slow link, short enough that one hung smoke can't stall boot. */
+const SMOKE_TIMEOUT_MS = 30_000;
 
 export interface ExtensionHostOptions {
   bus: EventBus;
@@ -70,9 +76,13 @@ export interface ExtensionHostOptions {
    *  Defaults to the in-process legacy executor; a microVM backend implements
    *  the same interface. */
   executor?: ExtensionExecutor;
+  /** Cap on a single smoke gate. Default 30s. */
+  smokeTimeoutMs?: number;
 }
 
-export type SmokeResult = { ok: true } | { ok: false; error: string };
+export type SmokeResult =
+  | { ok: true }
+  | { ok: false; error: string; classification: FailureClass };
 
 export interface ExtensionInventoryEntry {
   name: string;
@@ -92,7 +102,12 @@ export interface ExtensionHost {
   get(name: string): LoadedExtension | undefined;
   discover(): Promise<string[]>;
   load(name: string): Promise<LoadedExtension>;
-  unload(name: string): Promise<void>;
+  /** `retainStatus` leaves the stored status alone, so a row that read
+   *  "active" still reads "active" afterwards — that's the marker the boot
+   *  recovery supervisor reads as "this was running, converge back".
+   *  Used by daemon shutdown and by reload(); an explicit agent/human
+   *  unload keeps writing "inactive". */
+  unload(name: string, opts?: { retainStatus?: boolean }): Promise<void>;
   reload(name: string): Promise<LoadedExtension>;
   /** Full picture of what's on disk: registered, on-disk-but-unregistered,
    *  and broken/unloadable manifest cases. Lets agents (and the `olle extension list`
@@ -166,6 +181,7 @@ export function createExtensionHost(opts: ExtensionHostOptions): ExtensionHost {
   const threshold = opts.failureThreshold ?? 2;
   const windowMs = opts.failureWindowMs ?? 5 * 60 * 1000;
   const executor = opts.executor ?? createLegacyExecutor({ hostId: opts.hostId });
+  const smokeTimeoutMs = opts.smokeTimeoutMs ?? SMOKE_TIMEOUT_MS;
 
   mkdirSync(opts.extensionsDir, { recursive: true });
 
@@ -587,6 +603,33 @@ export function createExtensionHost(opts: ExtensionHostOptions): ExtensionHost {
     toolsByExt.delete(extensionId);
   }
 
+  /** Bound the smoke gate. SmokeTest's signature carries no abort signal —
+   *  and wild extension code wouldn't honour one anyway — so on timeout the
+   *  losing promise keeps running; a late throw from it lands in
+   *  fault-isolation unattributed. Accepted: a hung smoke otherwise stalls
+   *  boot forever. The message says "timed out" so the failure classifier
+   *  reads it as transient. */
+  async function smokeWithTimeout(staged: StagedExtension, manifest: Manifest): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        executor.smoke(staged, manifest, resolveManifestSecrets(manifest), opts.bus),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new Error(
+                `extensions: smoke test for "${manifest.name}" timed out after ${smokeTimeoutMs}ms`,
+              ),
+            );
+          }, smokeTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function load(name: string): Promise<LoadedExtension> {
     if (loaded.has(name)) throw new Error(`extensions: ${name} already loaded`);
     const extDir = resolve(opts.extensionsDir, name);
@@ -601,9 +644,9 @@ export function createExtensionHost(opts: ExtensionHostOptions): ExtensionHost {
     const staged = await executor.stage(extDir, name);
 
     // Smoke-gate before any side-effect-ful registration.
-    await executor.smoke(staged, manifest, resolveManifestSecrets(manifest), opts.bus);
+    await smokeWithTimeout(staged, manifest);
 
-    const extensionId = upsertRow(opts.store, manifest, extDir);
+    const { id: extensionId, priorStatus } = upsertRow(opts.store, manifest, extDir);
 
     // One revocation record per load; purgeRegistry flips it on unload/rollback.
     const revocation = { revoked: false };
@@ -625,7 +668,10 @@ export function createExtensionHost(opts: ExtensionHostOptions): ExtensionHost {
       await startTriggers(extensionId, manifest, revocation);
     } catch (err) {
       await purgeRegistry(extensionId, name);
-      markStatus(opts.store, extensionId, "inactive");
+      // An extension that was active before this attempt keeps its "active"
+      // row: that's the "was running, converge back" marker the recovery
+      // supervisor reads. Only a row that never worked drops to inactive.
+      if (priorStatus !== "active") markStatus(opts.store, extensionId, "inactive");
       throw err;
     }
 
@@ -649,7 +695,7 @@ export function createExtensionHost(opts: ExtensionHostOptions): ExtensionHost {
     return record;
   }
 
-  async function unload(name: string): Promise<void> {
+  async function unload(name: string, unloadOpts?: { retainStatus?: boolean }): Promise<void> {
     const record = loaded.get(name);
     if (!record) return;
     await purgeRegistry(record.id, name);
@@ -666,7 +712,7 @@ export function createExtensionHost(opts: ExtensionHostOptions): ExtensionHost {
     }
     loaded.delete(name);
     // Preserve "crashed" status — an explicit revert/enable will clear it.
-    if (record.status !== "crashed") {
+    if (!unloadOpts?.retainStatus && record.status !== "crashed") {
       markStatus(opts.store, record.id, "inactive");
     }
     opts.bus.publish({
@@ -679,7 +725,9 @@ export function createExtensionHost(opts: ExtensionHostOptions): ExtensionHost {
   }
 
   async function reload(name: string): Promise<LoadedExtension> {
-    if (loaded.has(name)) await unload(name);
+    // The row keeps whatever status it had: a reload is a step inside
+    // "should be running", not a decision to stop running.
+    if (loaded.has(name)) await unload(name, { retainStatus: true });
     return load(name);
   }
 
@@ -729,29 +777,36 @@ export function createExtensionHost(opts: ExtensionHostOptions): ExtensionHost {
     return out;
   }
 
+  /** Every failure arm of smokeTest carries the classification, so the
+   *  agent reading a `run_smoke_test` result knows whether to fix code or
+   *  wait for the network. */
+  const smokeFailure = (err: unknown): SmokeResult => {
+    const { classification, message } = classifyFailure(err);
+    return { ok: false, error: message, classification };
+  };
+
   async function smokeTest(name: string): Promise<SmokeResult> {
     const extDir = resolve(opts.extensionsDir, name);
     if (!existsSync(extDir)) {
-      return { ok: false, error: `extensions: ${name} not found on disk` };
+      return smokeFailure(new Error(`extensions: ${name} not found on disk`));
     }
     let manifest: Manifest;
     try {
       manifest = readManifest(extDir);
     } catch (err) {
-      return { ok: false, error: (err as Error).message };
+      return smokeFailure(err);
     }
     if (manifest.name !== name) {
-      return {
-        ok: false,
-        error: `extensions: manifest name "${manifest.name}" != dir "${name}"`,
-      };
+      return smokeFailure(
+        new Error(`extensions: manifest name "${manifest.name}" != dir "${name}"`),
+      );
     }
     try {
       const staged = await executor.stage(extDir, name);
-      await executor.smoke(staged, manifest, resolveManifestSecrets(manifest), opts.bus);
+      await smokeWithTimeout(staged, manifest);
       return { ok: true };
     } catch (err) {
-      return { ok: false, error: (err as Error).message };
+      return smokeFailure(err);
     }
   }
 
@@ -884,9 +939,18 @@ function loadScopeForAgent(store: Store, agentId: string): AgentScope {
   return (row.scope as AgentScope) ?? {};
 }
 
-function upsertRow(store: Store, manifest: Manifest, path: string): string {
+/** Returns the row id plus the status it held *before* this load attempt —
+ *  the failed-load rollback needs to know whether it is knocking down a
+ *  working extension or a first-time one. */
+function upsertRow(
+  store: Store,
+  manifest: Manifest,
+  path: string,
+): { id: string; priorStatus?: ExtensionStatus } {
   const existing = store.select().from(tables.extensions).where(eq(tables.extensions.name, manifest.name)).all();
-  if (existing.length > 0) return existing[0]!.id;
+  if (existing.length > 0) {
+    return { id: existing[0]!.id, priorStatus: existing[0]!.status as ExtensionStatus };
+  }
   const id = ulid();
   store
     .insert(tables.extensions)
@@ -898,7 +962,7 @@ function upsertRow(store: Store, manifest: Manifest, path: string): string {
       createdAt: Date.now(),
     })
     .run();
-  return id;
+  return { id };
 }
 
 function markStatus(store: Store, id: string, status: "active" | "inactive" | "crashed"): void {

@@ -1,6 +1,7 @@
 import type { EventBus } from "../bus/index.ts";
 import type { Event, Unsubscribe } from "../bus/types.ts";
 import type { Tier } from "../scheduler/index.ts";
+import type { FailureClass } from "./failure.ts";
 
 export type ExtensionStatus = "active" | "inactive" | "crashed";
 
@@ -267,6 +268,20 @@ export type SmokeTest = (
   bus: EventBus,
   ctx?: SmokeContext,
 ) => Promise<void> | void;
+
+/** One extension the boot recovery supervisor is still retrying. Produced by
+ *  its `snapshot()`; consumed by the status surfaces so a failing extension
+ *  is visible as "retrying", not as a bare "unregistered". */
+export interface ExtensionRecoveryState {
+  name: string;
+  error: string;
+  classification: FailureClass;
+  /** Failed attempts so far; 1 is the boot attempt. */
+  attempts: number;
+  /** Epoch ms of the next scheduled retry, if one is armed. */
+  nextRetryAt?: number;
+  escalated: boolean;
+}
 
 /** Internal: the loaded, live extension record. */
 export interface LoadedExtension {

@@ -510,6 +510,95 @@ describe("smoke gate", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toMatch(/not found on disk/);
   });
+
+  it("carries a failure classification on a failed smokeTest", async () => {
+    const r = rig();
+    writeExt(tmp, "offline", {
+      index: `export function register() {}`,
+      smoke: `export async function smokeTest() {
+        throw Object.assign(new Error("fetch failed"), { code: "ECONNREFUSED" });
+      }`,
+    });
+    writeExt(tmp, "wrong-key", {
+      index: `export function register() {}`,
+      smoke: `export async function smokeTest() { throw new Error("401 Unauthorized"); }`,
+    });
+    const host = createExtensionHost({ ...r, extensionsDir: tmp });
+    const offline = await host.smokeTest("offline");
+    expect(offline).toMatchObject({ ok: false, classification: "transient" });
+    const wrongKey = await host.smokeTest("wrong-key");
+    expect(wrongKey).toMatchObject({ ok: false, classification: "permanent" });
+  });
+
+  it("times out a hung smoke and says so", async () => {
+    const r = rig();
+    writeExt(tmp, "hung", {
+      index: `export function register() {}`,
+      smoke: `export async function smokeTest() {
+        await new Promise((res) => setTimeout(res, 400));
+      }`,
+    });
+    const host = createExtensionHost({ ...r, extensionsDir: tmp, smokeTimeoutMs: 30 });
+    const result = await host.smokeTest("hung");
+    expect(result.ok).toBe(false);
+    // "timed out" is load-bearing text: it is what classifies a hang as
+    // transient rather than as broken code.
+    if (!result.ok) {
+      expect(result.error).toMatch(/timed out/);
+      expect(result.classification).toBe("transient");
+    }
+  });
+});
+
+describe("stored status semantics", () => {
+  const statusOf = (r: ReturnType<typeof rig>, name: string) =>
+    r.store.raw
+      .query<{ status: string }, [string]>("SELECT status FROM extensions WHERE name = ?")
+      .get(name)?.status;
+
+  it("plain unload writes inactive", async () => {
+    const r = rig();
+    writeExt(tmp, "deliberate", { index: `export function register() {}` });
+    const host = createExtensionHost({ ...r, extensionsDir: tmp });
+    await host.load("deliberate");
+    expect(statusOf(r, "deliberate")).toBe("active");
+    await host.unload("deliberate");
+    expect(statusOf(r, "deliberate")).toBe("inactive");
+  });
+
+  it("unload({ retainStatus: true }) leaves the row active", async () => {
+    // Daemon shutdown is not a decision to stop running the extension —
+    // the row must still read active so the next boot converges back to it.
+    const r = rig();
+    writeExt(tmp, "shutdown", { index: `export function register() {}` });
+    const host = createExtensionHost({ ...r, extensionsDir: tmp });
+    await host.load("shutdown");
+    await host.unload("shutdown", { retainStatus: true });
+    expect(statusOf(r, "shutdown")).toBe("active");
+  });
+
+  it("a register-stage failure preserves a prior active row", async () => {
+    const r = rig();
+    writeExt(tmp, "regress", { index: `export function register() {}` });
+    const host = createExtensionHost({ ...r, extensionsDir: tmp });
+    await host.load("regress");
+    writeFileSync(
+      join(tmp, "regress", "index.ts"),
+      `export function register() { throw new Error("boom on reload"); }`,
+    );
+    await expect(host.reload("regress")).rejects.toThrow(/boom on reload/);
+    expect(statusOf(r, "regress")).toBe("active");
+  });
+
+  it("a register-stage failure on a never-loaded extension writes inactive", async () => {
+    const r = rig();
+    writeExt(tmp, "firsttry", {
+      index: `export function register() { throw new Error("boom"); }`,
+    });
+    const host = createExtensionHost({ ...r, extensionsDir: tmp });
+    await expect(host.load("firsttry")).rejects.toThrow(/boom/);
+    expect(statusOf(r, "firsttry")).toBe("inactive");
+  });
 });
 
 describe("inventory", () => {

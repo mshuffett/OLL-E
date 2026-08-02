@@ -47,6 +47,7 @@ import { buildReasoningTools } from "../tools/reasoning.ts";
 import { createToolResultStore } from "../store/tool-results.ts";
 import { checkCoreInvariants, formatFailures } from "../boot/invariants.ts";
 import { startChatHealthMonitor, type ChatHealthMonitor } from "./chat-health.ts";
+import { startExtensionRecovery } from "./extension-recovery.ts";
 import { installFaultIsolation, type FaultIsolation } from "./fault-isolation.ts";
 import {
   buildMemoryTools,
@@ -312,6 +313,19 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
         : Promise.reject(new Error("tool dispatch unavailable (chat backend not up)")),
   };
 
+  // Boot-load failures route through the supervisor: it classifies them and
+  // retries the ones the world caused, and it is the single publisher of
+  // `extension.load-failed` (enriched with classification + retry plan).
+  // Constructed before the IPC server so `extensions.list` can report the
+  // live retry state from the first request onward.
+  const recovery = startExtensionRecovery({
+    bus,
+    store,
+    hostId,
+    host: extensions,
+    quiet: opts.quiet,
+  });
+
   const ipc = createIpcServer({
     socketPath: paths.socketFile,
     bus,
@@ -364,13 +378,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
       if (!opts.quiet) {
         console.error(`olle: extension "${name}" failed to load: ${(err as Error).message}`);
       }
-      bus.publish({
-        type: "extension.load-failed",
-        hostId,
-        actorId: hostId,
-        durable: true,
-        payload: { name, error: (err as Error).message },
-      });
+      recovery.noteBootFailure(name, err);
     }
   }
 
@@ -1059,6 +1067,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
     // safe if the manager never came up (no API key).
     managerHolder.ref?.shutdown();
     chatHealth?.stop();
+    recovery.stop();
     chat?.stop();
     clearInterval(sweepTimer);
     memoryProjector.stop();
@@ -1067,7 +1076,9 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
     scheduler.close();
     for (const ext of extensions.list()) {
       try {
-        await extensions.unload(ext.manifest.name);
+        // Shutdown is not "stop running this" — the row must still read
+        // active so the next boot converges back to it.
+        await extensions.unload(ext.manifest.name, { retainStatus: true });
       } catch {
         /* best-effort */
       }

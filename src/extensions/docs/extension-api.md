@@ -132,6 +132,18 @@ It runs **in-process on a staged copy** with the real bus and real secrets — n
 
 **A missing `smoke.ts` is legal and passes.** This is deliberate for tool-only extensions — a pure function with no I/O has nothing to probe. Write a smoke whenever your extension touches config, secrets, or a wire format; that's where staging catches lies before they go live, and the smoke's error message is what the human sees when setup is wrong. Make it diagnose: "cannot reach URL" and "credentials rejected" are different failures — say which.
 
+**Preserve the cause when you rethrow.** The host classifies every load failure as *transient* (the world was unreachable — network, DNS, upstream 5xx, timeout, rate limit) or *permanent* (broken code, rejected credentials, bad manifest), and at boot it automatically retries the transient ones on a backoff until they load. That classification reads `err.code` and `err.name` down the cause chain, so flattening an error into a bare string throws the evidence away:
+
+```ts
+try {
+  await fetch(url);
+} catch (err) {
+  throw new Error("telegram getMe — " + err.message, { cause: err });
+}
+```
+
+Keep the diagnostic prose too: the classifier also reads the message, so "Unable to connect", "429", and "401 Unauthorized" each land on the right side even when the cause is gone. A smoke gate is capped at 30s; a hang is reported as a timeout and treated as transient.
+
 ## register(api) reference
 
 The `api` handed to `register()` is your whole world. Every member:

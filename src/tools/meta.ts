@@ -33,6 +33,7 @@ import {
   revertSubtree,
 } from "../extensions/git.ts";
 import { DOCS_SUBPATH } from "../extensions/docs.ts";
+import { classifyFailure } from "../extensions/failure.ts";
 import { validateManifestWithWarnings } from "../extensions/manifest.ts";
 import { getStarter, hasSetupGuide, installStarter, listStarters } from "../starters/index.ts";
 
@@ -345,8 +346,21 @@ export function buildMetaTools(opts: MetaToolsOptions): ToolDef[] {
     },
     execute: async ({ name }) => {
       const existing = extensions.get(name);
-      const ext = existing ? await extensions.reload(name) : await extensions.load(name);
-      return { status: ext.status, failures: ext.failures };
+      try {
+        const ext = existing ? await extensions.reload(name) : await extensions.load(name);
+        return { status: ext.status, failures: ext.failures };
+      } catch (err) {
+        // Say whether retrying the same call is worth anything. No
+        // background retry is armed here — the agent is already in the
+        // loop, and a supervisor timer racing its next attempt would
+        // split-brain. Boot failures are the supervisor's job.
+        const { classification, message } = classifyFailure(err);
+        const hint =
+          classification === "transient"
+            ? "[transient — likely environmental; retry when connectivity returns]"
+            : "[permanent — code, config, or credentials; fix before retrying]";
+        throw new Error(`${message} ${hint}`, { cause: err });
+      }
     },
   };
 
