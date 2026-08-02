@@ -48,6 +48,7 @@ import { createToolResultStore } from "../store/tool-results.ts";
 import { checkCoreInvariants, formatFailures } from "../boot/invariants.ts";
 import { startChatHealthMonitor, type ChatHealthMonitor } from "./chat-health.ts";
 import { startExtensionRecovery } from "./extension-recovery.ts";
+import { startExtensionEscalator } from "./extension-escalation.ts";
 import { installFaultIsolation, type FaultIsolation } from "./fault-isolation.ts";
 import {
   buildMemoryTools,
@@ -228,6 +229,18 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
     secrets: (name) => readSecret(paths.secretsDir, name),
     resolveMailbox: (threadId) => managerHolder.ref?.resolveMailbox(threadId),
   });
+  // Failure telling. Subscribed before anything can fail to load, so a boot
+  // failure on the very first discover pass still reaches the inbox and the
+  // root agent's mailbox.
+  const escalator = startExtensionEscalator({
+    bus,
+    inbox,
+    extensions,
+    hostId,
+    ownerAgentId: humanAgentId,
+    agentId: rootAgentId,
+    quiet: opts.quiet,
+  });
   const ledger = createLedger({ bus, store, hostId });
 
   // Route stray throws (timer callbacks, microtasks, naked promise
@@ -331,6 +344,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
     bus,
     version: opts.version ?? "0.0.0",
     extensions,
+    recoveryState: recovery.snapshot,
     paths,
     store,
     rootAgentId,
@@ -1068,6 +1082,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
     managerHolder.ref?.shutdown();
     chatHealth?.stop();
     recovery.stop();
+    escalator.stop();
     chat?.stop();
     clearInterval(sweepTimer);
     memoryProjector.stop();

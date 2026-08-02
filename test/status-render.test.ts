@@ -170,6 +170,53 @@ describe("renderStatus — populated", () => {
     expect(s).toContain("bad token");
   });
 
+  test("retrying extension renders the error and the next retry", () => {
+    const exts = [
+      { name: "discord", status: "registered" },
+      {
+        name: "telegram",
+        status: "unregistered",
+        recovery: {
+          name: "telegram",
+          error: "Unable to connect. Is the computer able to access the url?",
+          classification: "transient" as const,
+          attempts: 3,
+          nextRetryAt: NOW + 30_000,
+          escalated: false,
+        },
+      },
+    ];
+    const s = plain(run(baseData({ exts }), 100));
+    expect(s).toContain("1 registered");
+    expect(s).toContain("1 retrying");
+    // Retrying is its own bucket — never also counted as unregistered.
+    expect(s).not.toContain("unregistered");
+    expect(s).toContain("✗ telegram");
+    expect(s).toContain("load failed (transient)");
+    expect(s).toContain("Unable to connect");
+    expect(s).toContain("retry 4 in 30s");
+  });
+
+  test("escalated extension points at the inbox instead of a countdown", () => {
+    const exts = [
+      {
+        name: "telegram",
+        status: "unregistered",
+        recovery: {
+          name: "telegram",
+          error: "Unable to connect",
+          classification: "transient" as const,
+          attempts: 7,
+          nextRetryAt: NOW + 900_000,
+          escalated: true,
+        },
+      },
+    ];
+    const s = plain(run(baseData({ exts }), 100));
+    expect(s).toContain("still failing after 7 attempts, see olle inbox");
+    expect(s).not.toContain("retry 8");
+  });
+
   test("teams section renders only when a team exists, with peer rows", () => {
     const teams = {
       teams: [

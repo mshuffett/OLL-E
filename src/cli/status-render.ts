@@ -27,6 +27,7 @@ import {
   wrap,
   type Colorer,
 } from "./render.ts";
+import type { ExtensionRecoveryState } from "../extensions/types.ts";
 import type {
   AgentSelf,
   RunHistoryRow,
@@ -55,6 +56,10 @@ export interface StatusExt {
   name: string;
   status: string; // "registered" | "unregistered" | "broken"
   error?: string;
+  /** Present while the boot recovery supervisor is still retrying this one.
+   *  Without it a failed-at-boot extension renders as a bare "unregistered"
+   *  with no hint that the host is working on it. */
+  recovery?: ExtensionRecoveryState;
 }
 
 export interface StatusInboxRow {
@@ -113,7 +118,7 @@ export function renderStatus(data: StatusData, opts: StatusRenderOpts): string {
   renderUsage(out, C, data.usage, sinceLabel, width);
   renderRuns(out, C, data.runs, sinceLabel);
   renderThreads(out, C, data.threads, now, width);
-  renderExtensions(out, C, data.exts, width);
+  renderExtensions(out, C, data.exts, width, now);
 
   // Drop the trailing blank the last section pushed.
   while (out.length > 0 && out[out.length - 1] === "") out.pop();
@@ -424,18 +429,30 @@ function threadSnippet(firstUserText: string | null): string {
   return raw || "(no messages yet)";
 }
 
-function renderExtensions(out: string[], C: Colorer, exts: StatusExt[], width: number): void {
+function renderExtensions(
+  out: string[],
+  C: Colorer,
+  exts: StatusExt[],
+  width: number,
+  now: number,
+): void {
   out.push(heading(C, "extensions"));
   if (exts.length === 0) {
     pushEmpty(out, C, "  ", "No extensions installed.");
     out.push("");
     return;
   }
-  const registered = exts.filter((e) => e.status === "registered").length;
-  const broken = exts.filter((e) => e.status === "broken");
-  const unregistered = exts.filter((e) => e.status === "unregistered").length;
+  // An extension under active recovery counts as "retrying", not as
+  // "unregistered" — one entry, one bucket, so the tally can't read as two
+  // separate extensions.
+  const retrying = exts.filter((e) => e.recovery);
+  const rest = exts.filter((e) => !e.recovery);
+  const registered = rest.filter((e) => e.status === "registered").length;
+  const broken = rest.filter((e) => e.status === "broken");
+  const unregistered = rest.filter((e) => e.status === "unregistered").length;
   const parts: string[] = [C(ANSI.success, `${registered} registered`)];
   if (broken.length > 0) parts.push(C(ANSI.error, `${broken.length} broken`));
+  if (retrying.length > 0) parts.push(C(ANSI.warning, `${retrying.length} retrying`));
   if (unregistered > 0) parts.push(C(ANSI.warning, `${unregistered} unregistered`));
   out.push("  " + parts.join(C(ANSI.muted, "   ·   ")));
   for (const b of broken) {
@@ -444,6 +461,20 @@ function renderExtensions(out: string[], C: Colorer, exts: StatusExt[], width: n
     const room = width - 6 - b.name.length - 2;
     const why = b.error && room > 4 ? "  " + C(ANSI.muted, clip(b.error, room)) : "";
     out.push("    " + C(ANSI.error, "✗") + " " + C(ANSI.text, b.name) + why);
+  }
+  for (const e of retrying) {
+    const r = e.recovery!;
+    const tail = r.escalated
+      ? `still failing after ${r.attempts} attempts, see olle inbox`
+      : r.nextRetryAt != null
+        ? `retry ${r.attempts + 1} in ${fmtAge(Math.max(0, r.nextRetryAt - now))}`
+        : `attempt ${r.attempts}`;
+    const head = `load failed (${r.classification}): `;
+    const room = width - 6 - e.name.length - 2 - head.length - tail.length - 3;
+    const why = room > 4 ? `${head}${clip(r.error, room)} — ${tail}` : `${head}${tail}`;
+    out.push(
+      "    " + C(ANSI.warning, "✗") + " " + C(ANSI.text, e.name) + "  " + C(ANSI.muted, why),
+    );
   }
   out.push("");
 }

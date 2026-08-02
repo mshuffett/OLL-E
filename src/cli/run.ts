@@ -33,7 +33,7 @@ import {
   renderPublishAck,
   type TeamStatusData,
 } from "./team-render.ts";
-import { renderStatus, renderInspectAgent } from "./status-render.ts";
+import { renderStatus, renderInspectAgent, type StatusExt } from "./status-render.ts";
 import { renderInboxList, renderInboxShow } from "./inbox-render.ts";
 import { makeColorer } from "./render.ts";
 import type {
@@ -271,14 +271,8 @@ async function cmdStatus(args: string[]): Promise<void> {
           .call<{ rootAgentId: string }>("status.rootAgent")
           .catch(() => null),
         client
-          .call<
-            Array<{
-              name: string;
-              status: "registered" | "unregistered" | "broken";
-              error?: string;
-            }>
-          >("extensions.list")
-          .catch(() => [] as Array<{ name: string; status: string; error?: string }>),
+          .call<StatusExt[]>("extensions.list")
+          .catch(() => [] as StatusExt[]),
         client
           .call<UsageStats>("observability.usage", { since: sinceMs })
           .catch(() => null),

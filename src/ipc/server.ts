@@ -11,7 +11,7 @@ import {
 import { join } from "node:path";
 import type { EventBus } from "../bus/index.ts";
 import type { ExtensionHost } from "../extensions/index.ts";
-import type { ToolDef } from "../extensions/types.ts";
+import type { ExtensionRecoveryState, ToolDef } from "../extensions/types.ts";
 import { history, revertSubtree } from "../extensions/git.ts";
 import { installStarter, listStarters } from "../starters/index.ts";
 import type { OllePaths } from "../paths.ts";
@@ -47,6 +47,10 @@ export interface IpcServerOptions {
   /** Version string returned by the `version` method. */
   version: string;
   extensions?: ExtensionHost;
+  /** Live view of the extensions the boot recovery supervisor is retrying.
+   *  Merged into `extensions.list` so a failing extension reads as
+   *  "retrying, attempt N" instead of a bare "unregistered". */
+  recoveryState?: () => ExtensionRecoveryState[];
   paths?: OllePaths;
   /** Store used by the observability.* methods. The CLI surface and the
    *  agent-callable tools both read through src/observability/, so they
@@ -304,7 +308,15 @@ async function dispatch(
         // list_extensions tool does. Two surfaces, one source of truth per
         // the observability rule.
         const inv = await opts.extensions.inventory();
-        send({ id: req.id, ok: true, value: inv });
+        const retrying = new Map((opts.recoveryState?.() ?? []).map((r) => [r.name, r]));
+        send({
+          id: req.id,
+          ok: true,
+          value: inv.map((e) => {
+            const recovery = retrying.get(e.name);
+            return recovery ? { ...e, recovery } : e;
+          }),
+        });
         return;
       }
       case "extensions.reload": {

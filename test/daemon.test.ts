@@ -166,4 +166,49 @@ describe("daemon + ipc", () => {
     expect(rows[0]!.to_agent_id).toBe(daemon.rootAgentId);
     expect(daemon.extensions.get("boot-bridge")?.status).toBe("active");
   });
+
+  it("escalates a permanently failing boot load to the inbox and the root mailbox", async () => {
+    client.close();
+    await daemon.shutdown();
+    rmSync(tmp, { recursive: true, force: true });
+
+    tmp = mkdtempSync(join(tmpdir(), "olle-test-"));
+    const extDir = join(tmp, "extensions", "badauth");
+    mkdirSync(extDir, { recursive: true });
+    writeFileSync(
+      join(extDir, "manifest.json"),
+      JSON.stringify({ name: "badauth", version: "0.1.0", description: "escalation test" }, null, 2),
+    );
+    writeFileSync(join(extDir, "index.ts"), "export function register() {}\n");
+    // Auth-shaped: the classifier calls it permanent, so nothing retries it
+    // and the escalator must tell someone immediately.
+    writeFileSync(
+      join(extDir, "smoke.ts"),
+      `export function smokeTest() { throw new Error("401 unauthorized"); }\n`,
+    );
+
+    daemon = await startDaemon({ root: tmp, version: "test", quiet: true });
+    client = await connectIpc(daemon.paths.socketFile);
+    // The escalation reads git provenance before proposing.
+    await new Promise((r) => setTimeout(r, 50));
+
+    const decisions = daemon.store.raw
+      .query<{ payload: string; tier: string }, [string]>(
+        "SELECT payload, tier FROM decisions WHERE owner_agent_id = ?",
+      )
+      .all(daemon.humanAgentId);
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]!.tier).toBe("strategic");
+    const payload = JSON.parse(decisions[0]!.payload) as Record<string, unknown>;
+    expect(payload.kind).toBe("extension-failure");
+    expect(payload.name).toBe("badauth");
+
+    const wake = daemon.store.raw
+      .query<{ payload: string }, [string, string]>(
+        "SELECT payload FROM events WHERE type = ? AND thread_id = ?",
+      )
+      .all("chat.input", `mailbox:${daemon.rootAgentId}`);
+    expect(wake).toHaveLength(1);
+    expect((JSON.parse(wake[0]!.payload) as { systemAlert: boolean }).systemAlert).toBe(true);
+  });
 });
