@@ -13,6 +13,7 @@
           packages = [
             pkgs.bun
             pkgs.sqlite
+            pkgs.just
           ];
         };
       });

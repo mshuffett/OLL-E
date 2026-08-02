@@ -270,7 +270,9 @@ cmd_status() {
   echo "data:     $OLLE_HOME"
   service_status
   if daemon_reachable; then
-    "$BIN_DIR/olle" status | sed 's/^/  /'
+    # No indent pipe here: olle gates color/layout on stdout.isTTY, so piping
+    # through sed would strip its rendering.
+    "$BIN_DIR/olle" status
   else
     echo "daemon:   unreachable"
   fi

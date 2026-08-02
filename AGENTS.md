@@ -74,3 +74,4 @@ This applies on every turn, not just architectural ones. Refactors, doc edits, p
 - Don't create planning/summary docs unless asked. Work from conversation and the design files.
 - `docs/design/*.md` are the source of truth for design. Code follows them; when code has to diverge, update the doc in the same change.
 - Bun + TypeScript strict. SQLite + Drizzle with numbered migrations from 0001. ULID IDs. HLC timestamps. No ALTER in application code.
+- Common commands run through the `justfile`: `just test` / `just typecheck` / `just check`, `just build`, `just install` / `just update` (rebuild + swap the running daemon), `just status`. `just` bare lists the rest. Destructive: `just purge` deletes `~/.olle` — never run it against the user's live data.
