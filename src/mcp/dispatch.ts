@@ -30,7 +30,11 @@ import { loadAgentScope, wrapExtensionTool } from "../agent/chat.ts";
 import { redactToolResult } from "../agent/runtime.ts";
 import { redactInput, scrubSecrets } from "../agent/redaction.ts";
 import { getSecretsProvider } from "../agent/secrets-provider.ts";
-import { formatInputError, validateToolInput } from "../agent/validate-tool-input.ts";
+import {
+  coerceToolInput,
+  formatInputError,
+  validateToolInput,
+} from "../agent/validate-tool-input.ts";
 import {
   createTruncationState,
   DEFAULT_MAX_RESULT_BYTES,
@@ -175,11 +179,15 @@ export function createToolDispatch(deps: ToolDispatchDeps): ToolDispatch {
     // executor requires editing src/agent/runtime.ts, out of scope for this
     // change. Until then, edits to either pipeline must be mirrored by hand.
 
+    // Repair stringified object/array params first, so every trace below and
+    // the execution itself see the same, runnable input.
+    const args = coerceToolInput(tool.inputSchema, input);
+
     // Redact declared-sensitive input fields before anything is traced.
     const safeInput =
       tool.sensitiveInputFields && tool.sensitiveInputFields.length
-        ? redactInput(input, tool.sensitiveInputFields)
-        : input;
+        ? redactInput(args, tool.sensitiveInputFields)
+        : args;
 
     // Gate 1: scope/tier. Denied → durable tool.denied (same payload the
     // loop publishes) and a legible error back to the harness. No inbox
@@ -231,7 +239,7 @@ export function createToolDispatch(deps: ToolDispatchDeps): ToolDispatch {
     // Gate 2: structural input validation — a blind/mis-shaped call gets the
     // schema-carrying error it can self-correct from, not an opaque execute()
     // throw.
-    const problems = validateToolInput(tool.inputSchema, input);
+    const problems = validateToolInput(tool.inputSchema, args);
     if (problems.length > 0) {
       return emitResult(formatInputError(tool.name, problems, tool.inputSchema), true);
     }
@@ -246,8 +254,8 @@ export function createToolDispatch(deps: ToolDispatchDeps): ToolDispatch {
       secrets: {},
     };
     try {
-      const args = tool.validate ? tool.validate(input) : input;
-      const result = await tool.execute(args, ctx);
+      const validated = tool.validate ? tool.validate(args) : args;
+      const result = await tool.execute(validated, ctx);
       const safeResult = redactToolResult(tool, result);
       const rendered = typeof safeResult === "string" ? safeResult : JSON.stringify(safeResult);
       const scrubbed = deps.secretsDir

@@ -16,6 +16,15 @@
 // `additionalProperties: false`, and primitive type checks on declared
 // properties. Deep/semantic constraints are left to the vendor and to a
 // tool's own optional `validate()`.
+//
+// One wrong shape is common enough to repair rather than report: models emit
+// a nested object/array parameter as a JSON *string* (`"deliver":
+// "{\"kind\":\"telegram\"}"`), then anchor on their own rejected attempts and
+// retry the same shape until the work is abandoned. `coerceToolInput` parses
+// that string back into the declared type before validation runs, so the
+// intent the model plainly had is carried out instead of dead-ending in a
+// retry loop. It only ever repairs what parses to exactly the declared type;
+// anything else falls through to the normal error.
 
 /** Returns a list of human-legible problems; empty means the input is
  *  structurally acceptable. Permissive by design — an unrecognized or
@@ -67,6 +76,63 @@ export function validateToolInput(
   }
 
   return problems;
+}
+
+/** Returns the input with stringified object/array properties parsed back into
+ *  the type their schema declares. Non-mutating: a repaired input is a shallow
+ *  copy, an untouched one is returned as-is. Top-level only, matching the
+ *  validator's depth. */
+export function coerceToolInput(
+  schema: Record<string, unknown> | undefined,
+  input: unknown,
+): unknown {
+  if (!schema || typeof schema !== "object" || schema.type !== "object") {
+    return input;
+  }
+
+  // Whole-input case: some paths hand over the entire argument object as a
+  // string. Parse it first, then repair its properties as usual.
+  let raw = input;
+  if (typeof raw === "string") {
+    const whole = parseAs(raw, "object");
+    if (whole === undefined) return input;
+    raw = whole;
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return input;
+
+  const props =
+    schema.properties && typeof schema.properties === "object"
+      ? (schema.properties as Record<string, Record<string, unknown>>)
+      : {};
+
+  const obj = raw as Record<string, unknown>;
+  let out = obj === input ? undefined : { ...obj };
+  for (const [key, spec] of Object.entries(props)) {
+    const t = spec?.type;
+    // Single-type object/array declarations only. A `type: "string"` property
+    // whose content happens to be JSON is a legitimate value, never a mistake.
+    if (t !== "object" && t !== "array") continue;
+    const value = obj[key];
+    if (typeof value !== "string") continue;
+    const parsed = parseAs(value, t);
+    if (parsed === undefined) continue;
+    out ??= { ...obj };
+    out[key] = parsed;
+  }
+
+  return out ?? input;
+}
+
+/** Parses `text` as JSON, returning it only if it is exactly the declared type;
+ *  undefined means "leave the original alone". */
+function parseAs(text: string, type: "object" | "array"): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  return matchesType(parsed, type) ? parsed : undefined;
 }
 
 /** Renders the problems plus the expected schema into one tool-result string

@@ -24,7 +24,11 @@ import {
   maybeTruncateOne,
   type TruncateOptions,
 } from "./tool-truncate.ts";
-import { formatInputError, validateToolInput } from "./validate-tool-input.ts";
+import {
+  coerceToolInput,
+  formatInputError,
+  validateToolInput,
+} from "./validate-tool-input.ts";
 
 export interface AgentRunOptions {
   llm: Llm;
@@ -266,13 +270,20 @@ export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
     // the model saw.
     for (const block of completion.content) {
       if (block.type !== "tool_use") continue;
+      const tool = toolByName.get(block.name);
+      // Repair stringified object/array params before anything observes the
+      // input, so the traced call is the call that actually runs.
+      // Cast is sound: coercion returns either its input or a copy of it, and
+      // block.input is already an object.
+      const input = (
+        tool ? coerceToolInput(tool.inputSchema, block.input) : block.input
+      ) as Record<string, unknown>;
       opts.onStep?.({
         kind: "tool_use",
         id: block.id,
         name: block.name,
-        input: block.input,
+        input,
       });
-      const tool = toolByName.get(block.name);
       if (!tool) {
         const content = `unknown tool: ${block.name}`;
         pushResult(block.id, block.name, content, true);
@@ -282,7 +293,7 @@ export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
       if (opts.authorize) {
         const gate = opts.authorize(tool);
         if (!gate.ok) {
-          opts.onDenied?.({ tool, reason: gate.reason, input: block.input });
+          opts.onDenied?.({ tool, reason: gate.reason, input });
           const content = `permission denied: ${gate.reason}`;
           pushResult(block.id, block.name, content, true);
           opts.onStep?.({ kind: "tool_result_live", id: block.id, name: block.name, content, isError: true });
@@ -293,7 +304,7 @@ export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
       // tool (schema never loaded) or any wrong-shaped input gets a legible,
       // schema-carrying error it can self-correct from — instead of an opaque
       // throw from inside execute(). See validate-tool-input.ts.
-      const problems = validateToolInput(tool.inputSchema, block.input);
+      const problems = validateToolInput(tool.inputSchema, input);
       if (problems.length > 0) {
         const content = formatInputError(tool.name, problems, tool.inputSchema);
         pushResult(block.id, block.name, content, true);
@@ -301,7 +312,7 @@ export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
         continue;
       }
       try {
-        const args = tool.validate ? tool.validate(block.input) : block.input;
+        const args = tool.validate ? tool.validate(input) : input;
         const result = await tool.execute(args, opts.toolCtx);
         const safeResult = redactToolResult(tool, result);
         const rendered = typeof safeResult === "string" ? safeResult : JSON.stringify(safeResult);
