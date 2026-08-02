@@ -361,6 +361,7 @@ export async function smokeTest(_bus: unknown, ctx?: { secrets?: Record<string, 
     throw new Error(
       "local-llm smoke: cannot reach " + baseUrl + " — " + (err as Error).message +
         ". Is the server running? Point manifest.config.baseUrl at where it listens.",
+      { cause: err },
     );
   }
   if (!res.ok) {

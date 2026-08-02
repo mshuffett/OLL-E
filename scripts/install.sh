@@ -137,10 +137,15 @@ EOF
 
 write_systemd_unit() {
   mkdir -p "$(dirname "$SYSTEMD_UNIT")" "$OLLE_HOME/logs"
+  # Belt-and-suspenders: in user scope network-online.target often has no
+  # waiter (NetworkManager-wait-online is a system unit, not available to
+  # --user units), so this ordering can be a no-op. The daemon's own
+  # extension-recovery supervisor is the real fix for boot-before-network.
   cat >"$SYSTEMD_UNIT" <<EOF
 [Unit]
 Description=OLL-E daemon
-After=network.target
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=simple

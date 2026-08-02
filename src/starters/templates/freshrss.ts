@@ -240,7 +240,7 @@ export async function smokeTest(_bus, ctx) {
       signal: ctrl.signal,
     });
   } catch (err) {
-    throw new Error(\`freshrss smoke: cannot reach \${url} — \${(err as Error).message}. Check manifest.config.url.\`);
+    throw new Error(\`freshrss smoke: cannot reach \${url} — \${(err as Error).message}. Check manifest.config.url.\`, { cause: err });
   } finally {
     clearTimeout(t);
   }
