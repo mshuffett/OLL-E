@@ -54,7 +54,13 @@ type ModelRates = ModelPrice | PriceEra[];
 const PRICES: Record<string, Record<string, ModelRates>> = {
   anthropic: {
     // Opus 4.5+ priced 3x cheaper than the original Opus 4 / 4.1 tier.
-    // (Opus 4.0/4.1 were $15/$75; Opus 4.5/4.6/4.7/4.8 are $5/$25.)
+    // (Opus 4.0/4.1 were $15/$75; Opus 4.5/4.6/4.7/4.8 and Opus 5 are $5/$25.)
+    "claude-opus-5": {
+      inMicros: 5_000_000,
+      outMicros: 25_000_000,
+      cacheReadMicros: 500_000,
+      cacheCreationMicros: 6_250_000,
+    },
     "claude-opus-4-8": {
       inMicros: 5_000_000,
       outMicros: 25_000_000,

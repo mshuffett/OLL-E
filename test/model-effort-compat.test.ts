@@ -34,6 +34,9 @@ function tool(tools: any[], name: string): { execute: (a: any, c: any) => any } 
 
 describe("model capability table", () => {
   it("gates xhigh/max to Opus, low/medium/high broadly, none for Haiku", () => {
+    expect(supportsEffort("claude-opus-5", "max")).toBe(true);
+    expect(supportsEffort("claude-opus-5", "xhigh")).toBe(true);
+    expect(maxOutputTokens("claude-opus-5")).toBe(64_000);
     expect(supportsEffort("claude-opus-4-8", "max")).toBe(true);
     expect(supportsEffort("claude-opus-4-7", "xhigh")).toBe(true);
     expect(supportsEffort("claude-sonnet-4-6", "high")).toBe(true);

@@ -7,6 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   eraPriceAt,
+  hasPostedPrice,
   lookupPrice,
   priceTokens,
   type ModelPrice,
@@ -55,6 +56,12 @@ describe("priceTokens with at", () => {
     expect(past).toBe(now);
     // 5 + 25 + 0.5 + 6.25 = $36.75 per million of each bucket.
     expect(now).toBe(36_750_000);
+  });
+  test("claude-opus-5 is posted at the $5/$25 Opus tier", () => {
+    expect(hasPostedPrice("anthropic", "claude-opus-5")).toBe(true);
+    const p = lookupPrice("anthropic", "claude-opus-5");
+    expect(p.inMicros).toBe(5_000_000);
+    expect(p.outMicros).toBe(25_000_000);
   });
   test("unknown model still prices via FALLBACK regardless of timestamp", () => {
     const usage = { inputTokens: 1_000_000, outputTokens: 0 };

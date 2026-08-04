@@ -26,7 +26,8 @@ interface ModelCaps {
 }
 
 const CAPS: Record<string, ModelCaps> = {
-  // Opus tier: full effort range, 64k output, 200k window.
+  // Opus tier (Opus 5 and 4.x): full effort range, 64k output, 200k window.
+  "claude-opus-5": { efforts: EFFORT_ORDER, maxOutputTokens: 64_000, contextWindow: 200_000 },
   "claude-opus-4-8": { efforts: EFFORT_ORDER, maxOutputTokens: 64_000, contextWindow: 200_000 },
   "claude-opus-4-7": { efforts: EFFORT_ORDER, maxOutputTokens: 64_000, contextWindow: 200_000 },
   // Sonnet 4.6: effort dial GA, but xhigh/max are Opus-only.

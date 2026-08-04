@@ -32,6 +32,7 @@ export {
   findThinkingModelMemoryId,
   THINKING_MODEL_ROLE,
   THINKING_MODEL_TITLE,
+  MODEL_UNPRICED_SELECTED,
 } from "./model.ts";
 export {
   resolveReasoningEffort,

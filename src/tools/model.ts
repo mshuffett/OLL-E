@@ -4,8 +4,16 @@
 // thin, validating front door to memory_write, not a new home. It earns its
 // weight over a raw memory_write by enforcing the two things that make the
 // switch trustworthy:
-//   1. The model must have a posted price — otherwise the ledger would
-//      silently fall back and lie to the agent about its own physics.
+//   1. The provider must actually serve the model — proven by a live probe,
+//      not by a local table. The probe is the authority on existence;
+//      pricing.ts is the authority on rates only (no provider exposes a
+//      pricing API, so rates have to stay local and ship in the binary).
+//      A model the provider serves but this host has no posted rate for is
+//      accepted with LOUD fallback pricing: the result says so and a durable
+//      `model.unpriced-selected` event records it. Disclosed fallback is
+//      physics the agent can reason about; the old rule — refuse anything
+//      unpriced — made a new provider model unusable until a binary ship and
+//      dressed a local-table miss up as a provider verdict.
 //   2. A non-empty `reason` — the switch is never mechanically gated (no
 //      ask-up, per the cost-gate decision), but it must be justified: a
 //      human asked, or the agent judged the cost/intelligence trade worth it.
@@ -28,6 +36,7 @@ import {
 import {
   THINKING_MODEL_ROLE,
   THINKING_MODEL_TITLE,
+  MODEL_UNPRICED_SELECTED,
   resolveReasoningEffort,
   writeScalarPref,
 } from "../memory/index.ts";
@@ -39,9 +48,9 @@ export interface ModelToolsOptions {
   /** Live verification of a candidate model: a cheap probe call to the
    *  provider that throws if the model isn't actually served. Wired in
    *  production from the LLM adapter; omit to skip the smoke test (tests
-   *  that don't exercise it). "Posted price" proves the host can bill the
-   *  model, not that the API serves it — this closes that gap so a switch
-   *  can never brick the loop with a priced-but-unserved model. */
+   *  that don't exercise it). This is the authority on whether a model
+   *  exists — "posted price" only proves the host can bill it. With no probe
+   *  wired, an unpriced model fails closed: nothing can vouch for it. */
   probe?: (model: string, actorId: string) => Promise<void>;
 }
 
@@ -69,7 +78,7 @@ export function buildModelTools(opts: ModelToolsOptions): ToolDef[] {
     category: "host context",
     shortClause: "switch which model you think with (persists)",
     description:
-      'Choose the model you reason in. The choice is part of your identity — it\'s stored as a private memory and persists. Switching is never blocked, but you must justify it: pass `reason` saying why (a human asked, or you judged the cost/intelligence trade worth it). The reason is recorded with the switch. Only models the provider actually serves are accepted — the switch is smoke-tested with a real call before it commits, so a bad name changes nothing. Pass model "default" to stop overriding and fall back to the host default. Applies to your next NEW thread/conversation; the current and any active thread keep their model until they end (no restart, no mid-conversation swap).',
+      'Choose the model you reason in. The choice is part of your identity — it\'s stored as a private memory and persists. Switching is never blocked, but you must justify it: pass `reason` saying why (a human asked, or you judged the cost/intelligence trade worth it). The reason is recorded with the switch. Only models the provider actually serves are accepted — the switch is smoke-tested with a real call before it commits, so a bad name changes nothing. A model the provider serves but this host has no posted rate for is still accepted, billed at a conservative fallback rate that the result discloses. Pass model "default" to stop overriding and fall back to the host default. Applies to your next NEW thread/conversation; the current and any active thread keep their model until they end (no restart, no mid-conversation swap).',
     inputSchema: {
       type: "object",
       properties: {
@@ -98,27 +107,31 @@ export function buildModelTools(opts: ModelToolsOptions): ToolDef[] {
         );
       }
       const isDefault = model === DEFAULT_SENTINEL;
-      if (!isDefault && !hasPostedPrice("anthropic", model)) {
-        const known = postedModels("anthropic").join(", ");
-        throw new Error(
-          `set_thinking_model: no such priced model "${model}" on this host — pick one of: ${known} (or "default")`,
-        );
-      }
+      const known = postedModels("anthropic").join(", ");
+      // Posted rate ≠ served. These are two different questions with two
+      // different authorities: the provider knows what it serves, pricing.ts
+      // knows what it bills. Ask each the question it can answer.
+      const posted = isDefault || hasPostedPrice("anthropic", model);
 
-      // Smoke test before committing. The agent (and pricing.ts) can't know
-      // the provider actually serves a model — only a real call can. Probe
-      // with a cheap call; if it throws, the switch is rejected and nothing
-      // is written, so a bad model can never reach loop start and brick the
-      // turn. ("default" needs no probe — it can't be wrong.)
+      // Smoke test before committing. Only a real call can prove the provider
+      // serves a model; if it throws, the switch is rejected and nothing is
+      // written, so a bad model can never reach loop start and brick the turn.
+      // ("default" needs no probe — it can't be wrong.)
       if (!isDefault && probe) {
         try {
           await probe(model, ctx.actorId);
         } catch (err) {
           const msg = (err as Error)?.message ?? String(err);
           throw new Error(
-            `set_thinking_model: could not verify "${model}" with the provider — ${msg}. Not switched; nothing changed.`,
+            `set_thinking_model: the provider rejected "${model}" — ${msg}. Nothing changed. Models with posted rates on this host: ${known} (or "default").`,
           );
         }
+      } else if (!isDefault && !posted) {
+        // No probe wired and no posted rate: nothing can vouch for this model,
+        // so fail closed rather than commit a name nobody has verified.
+        throw new Error(
+          `set_thinking_model: "${model}" has no posted rate on this host and no provider probe is available to verify it — pick one of: ${known} (or "default")`,
+        );
       }
 
       writeScalarPref({
@@ -132,6 +145,27 @@ export function buildModelTools(opts: ModelToolsOptions): ToolDef[] {
         value: model,
         reason,
       });
+
+      // The provider serves it, this host can't price it. Commit, then say so
+      // twice — in the result the agent reads now, and in a durable event the
+      // principal can find later (query_events / olle events). A fallback rate
+      // nobody announced is the ledger lying; an announced one is an estimate.
+      // The event is also load-bearing, not just an audit line: it's the
+      // persisted record of this probe's verdict, and `resolveThinkingModel`
+      // reads it at boot to admit a model it cannot price (LOG 2026-08-04).
+      // So it must be published only on a path where the probe succeeded.
+      let pricingNote = "";
+      if (!posted) {
+        bus.publish({
+          type: MODEL_UNPRICED_SELECTED,
+          hostId,
+          actorId: ctx.actorId,
+          durable: true,
+          payload: { model, provider: "anthropic", actorId: ctx.actorId },
+        });
+        pricingNote =
+          ` Note: "${model}" has no posted rate on this host — the ledger bills it at the conservative fallback rate ($5/$25 per MTok) until a real rate lands in a binary update. Worth telling your principal so they post the real rate.`;
+      }
 
       // If the agent already has a reasoning-effort set that the new model
       // can't run, the runtime will clamp it. Say so now — silent clamping
@@ -154,7 +188,7 @@ export function buildModelTools(opts: ModelToolsOptions): ToolDef[] {
       return {
         model,
         applied: false,
-        note: `${base} Applies to your next new thread/conversation — this one and any active thread keep their current model until they end (start a fresh chat to think with it; no restart needed).${effortNote}`,
+        note: `${base} Applies to your next new thread/conversation — this one and any active thread keep their current model until they end (start a fresh chat to think with it; no restart needed).${effortNote}${pricingNote}`,
       };
     },
   };
