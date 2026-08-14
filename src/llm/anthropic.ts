@@ -61,7 +61,7 @@ export interface AnthropicAdapterOptions {
   fetch?: FetchLike;
 }
 
-export const DEFAULT_MODEL = "claude-opus-4-7";
+export const DEFAULT_MODEL = "claude-opus-5";
 const DEFAULT_MAX_RETRIES = 40;
 const CACHE_CONTROL = { type: "ephemeral" } as const;
 const ANTHROPIC_CACHE_OPTIONS = { anthropic: { cacheControl: CACHE_CONTROL } } as const;

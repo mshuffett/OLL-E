@@ -30,7 +30,9 @@ function fakeAdapter(provider: string, label: string): Llm {
 
 describe("providerForModel", () => {
   test("classifies known prefixes", () => {
+    expect(providerForModel("claude-opus-5")).toBe("anthropic");
     expect(providerForModel("claude-opus-4-7")).toBe("anthropic");
+    expect(providerForModel("gpt-5.6-sol")).toBe("openai");
     expect(providerForModel("gpt-5.5")).toBe("openai");
     expect(providerForModel("gpt-4o-mini")).toBe("openai");
     expect(providerForModel("o3")).toBe("openai");

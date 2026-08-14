@@ -92,6 +92,18 @@ const PRICES: Record<string, Record<string, ModelRates>> = {
     // never reported by OpenAI; the field exists for parity but stays 0.
     // gpt-5.5 prices are a placeholder mirroring gpt-5 — update when
     // OpenAI publishes the real rate sheet for the model.
+    "gpt-5.6-sol": {
+      inMicros: 5_000_000,
+      outMicros: 25_000_000,
+      cacheReadMicros: 2_500_000,
+      cacheCreationMicros: 5_000_000,
+    },
+    "gpt-5.6": {
+      inMicros: 5_000_000,
+      outMicros: 25_000_000,
+      cacheReadMicros: 2_500_000,
+      cacheCreationMicros: 5_000_000,
+    },
     "gpt-5.5": {
       inMicros: 5_000_000,
       outMicros: 25_000_000,

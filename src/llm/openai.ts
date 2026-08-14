@@ -54,7 +54,7 @@ export interface OpenAIAdapterOptions {
   fetch?: FetchLike;
 }
 
-export const DEFAULT_MODEL = "gpt-5.5";
+export const DEFAULT_MODEL = "gpt-5.6-sol";
 const DEFAULT_MAX_RETRIES = 40;
 
 export function createOpenAIAdapter(opts: OpenAIAdapterOptions = {}): Llm {

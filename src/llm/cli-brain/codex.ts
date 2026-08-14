@@ -1,11 +1,11 @@
-// Codex CLI adapter. Drives `codex exec --json` as an LLM backend, the sibling
-// of ./claude.ts: same shape, adapted to Codex's JSONL event stream and config
-// surface. The harness owns its inner loop; OLL-E's tools reach it over MCP,
-// configured through `-c mcp_servers.olle.*` overrides built from the bridge.
+// Codex SDK adapter. Uses `@openai/codex-sdk` to drive the Codex engine
+// as an LLM backend. Shares the same interface as ./claude.ts, adapting to
+// Codex's thread streaming API and config surface.
 //
-// Shares ./spawn.ts for all process plumbing; differs only in arg construction
-// and event parsing.
+// OLL-E's tools reach the turn over MCP (configured through `mcp_servers` in
+// the Codex SDK options).
 
+import { Codex, type ModelReasoningEffort } from "@openai/codex-sdk";
 import type { ReasoningEffort, Usage } from "../types.ts";
 import { zeroUsage } from "../types.ts";
 import { OLLE_MCP_SERVER_NAME } from "../../mcp/contract.ts";
@@ -25,7 +25,6 @@ import {
   matchesAny,
   num,
   resolveBinary,
-  streamLines,
 } from "./spawn.ts";
 
 const PROVIDER = "codex-cli";
@@ -41,20 +40,6 @@ const AUTH_PATTERNS = [
   /sign in/i,
 ];
 
-interface ParsedTurn {
-  text: string;
-  usage: Usage;
-  sessionId?: string;
-  sawTurnComplete: boolean;
-  errorText?: string;
-  code: number | null;
-  stderrText: string;
-  raw: string;
-}
-
-// Codex reports `input_tokens` INCLUSIVE of cached input, with the cached slice
-// in `cached_input_tokens`. Our Usage.inputTokens is uncached-only, so subtract.
-// `reasoning_output_tokens` is a breakdown of `output_tokens`, not additive.
 function mapUsage(u: unknown): Usage {
   const o = (u ?? {}) as Record<string, unknown>;
   const totalInput = num(o.input_tokens);
@@ -65,81 +50,18 @@ function mapUsage(u: unknown): Usage {
     inputTokens: uncachedInput,
     outputTokens: output,
     cacheReadInputTokens: cacheRead,
-    cacheCreationInputTokens: 0, // Codex has no cache-creation surcharge/field
+    cacheCreationInputTokens: 0,
     totalTokens: uncachedInput + output + cacheRead,
   };
 }
 
-async function runCodex(params: {
-  command: string;
-  args: string[];
-  stdin?: string;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-  onTextDelta?: (delta: string) => void;
-}): Promise<ParsedTurn> {
-  let text = "";
-  let usage = zeroUsage();
-  let sessionId: string | undefined;
-  let sawTurnComplete = false;
-  let errorText: string | undefined;
-  let raw = "";
-
-  const onLine = (line: string) => {
-    raw += line + "\n";
-    let ev: Record<string, unknown>;
-    try {
-      ev = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-    switch (ev.type) {
-      case "thread.started":
-        if (typeof ev.thread_id === "string") sessionId = ev.thread_id;
-        break;
-      case "item.completed": {
-        const item = ev.item as { type?: string; text?: string } | undefined;
-        if (item?.type === "agent_message" && typeof item.text === "string") {
-          text += item.text;
-          params.onTextDelta?.(item.text);
-        }
-        break;
-      }
-      case "turn.completed":
-        sawTurnComplete = true;
-        if (ev.usage) usage = mapUsage(ev.usage);
-        break;
-      case "turn.failed":
-      case "error": {
-        const e = ev.error as { message?: string } | undefined;
-        errorText =
-          (typeof e?.message === "string" && e.message) ||
-          (typeof ev.message === "string" ? (ev.message as string) : undefined) ||
-          "codex error";
-        break;
-      }
-    }
-  };
-
-  const { code, stderrText } = await streamLines({
-    command: params.command,
-    args: params.args,
-    ...(params.stdin !== undefined && { stdin: params.stdin }),
-    onLine,
-    signal: params.signal,
-    timeoutMs: params.timeoutMs,
-  });
-
-  return {
-    text,
-    usage,
-    sessionId,
-    sawTurnComplete,
-    errorText,
-    code,
-    stderrText,
-    raw,
-  };
+function mapEffort(effort: ReasoningEffort | undefined): ModelReasoningEffort | undefined {
+  if (!effort) return undefined;
+  if (effort === "low") return "low";
+  if (effort === "medium") return "medium";
+  if (effort === "high") return "high";
+  if (effort === "xhigh" || effort === "max") return "xhigh";
+  return undefined;
 }
 
 function classifyError(haystack: string): CliErrorCode {
@@ -147,50 +69,6 @@ function classifyError(haystack: string): CliErrorCode {
   if (matchesAny(haystack, QUOTA_PATTERNS)) return "quota";
   if (matchesAny(haystack, TRANSIENT_PATTERNS)) return "transient";
   return "unknown";
-}
-
-/** A turn failed if Codex reported an error, or exited non-zero without ever
- *  emitting `turn.completed`. Shared by runTurn's toResult and oneShot. */
-function turnFailed(parsed: ParsedTurn): boolean {
-  return (
-    parsed.errorText !== undefined ||
-    (!parsed.sawTurnComplete && parsed.code !== 0)
-  );
-}
-
-// Non-interactive, read-only sandbox for the harness's own shell/apply_patch.
-// OLL-E's tools reach the turn over the MCP bridge (Codex spawns MCP servers
-// itself, outside the shell sandbox), so the native shell needs no write
-// access — read-only keeps a misfired or adversarially-steered turn from
-// touching host state outside OLL-E's permission gate, while
-// `approval_policy=never` keeps exec non-interactive (it cannot prompt anyway).
-// Values are TOML literals (quoted strings). This replaces the far wider
-// `--dangerously-bypass-approvals-and-sandbox`, which lifted the sandbox whole.
-const SANDBOX_ARGS = [
-  "-c",
-  `sandbox_mode="read-only"`,
-  "-c",
-  `approval_policy="never"`,
-];
-
-// Codex exposes reasoning effort via `-c model_reasoning_effort=<low|medium|high>`.
-// OLL-E's scale (low/medium/high/xhigh/max) tops out higher, so clamp xhigh/max
-// down to high; undefined effort (the `off` case) omits the override entirely.
-function effortArgs(effort: ReasoningEffort | undefined): string[] {
-  if (!effort) return [];
-  const level = effort === "low" ? "low" : effort === "medium" ? "medium" : "high";
-  return ["-c", `model_reasoning_effort="${level}"`];
-}
-
-// Render the bridge into Codex `-c` config overrides. Values are parsed as TOML,
-// so JSON.stringify gives valid TOML string / string-array literals.
-function mcpConfigArgs(bridge: CliTurnRequest["bridge"]): string[] {
-  return [
-    "-c",
-    `mcp_servers.${OLLE_MCP_SERVER_NAME}.command=${JSON.stringify(bridge.command)}`,
-    "-c",
-    `mcp_servers.${OLLE_MCP_SERVER_NAME}.args=${JSON.stringify(bridge.args)}`,
-  ];
 }
 
 export interface CodexCliBrainOptions {
@@ -201,7 +79,7 @@ export interface CodexCliBrainOptions {
 export function createCodexCliBrain(
   opts: CodexCliBrainOptions = {},
 ): CliBrain & OneShotBrain {
-  const defaultModel = opts.model ?? "codex";
+  const defaultModel = opts.model ?? "gpt-5.6-sol";
 
   const resolve = () =>
     resolveBinary({
@@ -215,47 +93,71 @@ export function createCodexCliBrain(
     if (!bin) {
       return {
         status: "not-installed",
-        detail: "codex CLI not found (checked options.command, CODEX_BIN, PATH)",
+        detail: "codex CLI/SDK binary not found (checked options.command, CODEX_BIN, PATH)",
       };
     }
-    let parsed: ParsedTurn;
+
     try {
-      parsed = await runCodex({
-        command: bin,
-        args: [
-          "exec",
-          "--json",
-          "--skip-git-repo-check",
-          "Respond with the single word: hello.",
-        ],
-        signal,
-        timeoutMs: PROBE_TIMEOUT_MS,
+      const codex = new Codex({ codexPathOverride: bin });
+      const thread = codex.startThread({
+        skipGitRepoCheck: true,
+        sandboxMode: "read-only",
+        approvalPolicy: "never",
       });
-    } catch (err) {
-      if (err instanceof SpawnError && err.kind === "aborted") throw err;
+
+      const effectiveSignal = signal ?? AbortSignal.timeout(PROBE_TIMEOUT_MS);
+      const streamed = await thread.runStreamed("Respond with the single word: hello.", {
+        signal: effectiveSignal,
+      });
+
+      let text = "";
+      let sawTurnComplete = false;
+      let errorText: string | undefined;
+
+      for await (const ev of streamed.events) {
+        if (ev.type === "item.completed" && ev.item.type === "agent_message") {
+          text += ev.item.text;
+        } else if (ev.type === "turn.completed") {
+          sawTurnComplete = true;
+        } else if (ev.type === "turn.failed") {
+          errorText = ev.error?.message ?? "codex probe error";
+        } else if (ev.type === "error") {
+          errorText = ev.message ?? "codex probe error";
+        }
+      }
+
+      if (sawTurnComplete && !errorText && /hello/i.test(text)) {
+        return { status: "ready" };
+      }
+
+      const haystack = errorText ?? text;
+      if (matchesAny(haystack, AUTH_PATTERNS)) {
+        return {
+          status: "needs-login",
+          loginHint: "run: codex login",
+          detail: errorText,
+        };
+      }
+
       return {
         status: "broken",
-        detail: err instanceof Error ? err.message : String(err),
+        detail: errorText || `unexpected probe output`,
       };
-    }
-    const haystack = `${parsed.stderrText}\n${parsed.raw}`;
-    if (matchesAny(haystack, AUTH_PATTERNS)) {
+    } catch (err) {
+      if (err instanceof SpawnError && err.kind === "aborted") throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (matchesAny(msg, AUTH_PATTERNS)) {
+        return {
+          status: "needs-login",
+          loginHint: "run: codex login",
+          detail: msg,
+        };
+      }
       return {
-        status: "needs-login",
-        loginHint: "run: codex login",
-        detail: parsed.stderrText.trim() || parsed.errorText || undefined,
+        status: "broken",
+        detail: msg,
       };
     }
-    if (parsed.sawTurnComplete && !parsed.errorText && /hello/i.test(parsed.text)) {
-      return { status: "ready" };
-    }
-    return {
-      status: "broken",
-      detail:
-        parsed.errorText ||
-        parsed.stderrText.trim() ||
-        `unexpected probe output (exit ${parsed.code ?? "?"})`,
-    };
   }
 
   async function runTurn(req: CliTurnRequest): Promise<CliTurnResult> {
@@ -265,55 +167,93 @@ export function createCodexCliBrain(
         text: "",
         usage: zeroUsage(),
         stopReason: "error",
-        error: { code: "not_installed", message: "codex CLI not found" },
+        error: { code: "not_installed", message: "codex SDK binary not found" },
       };
     }
 
-    // Sandbox read-only + approvals never (see SANDBOX_ARGS): the harness's own
-    // shell runs sandboxed, OLL-E's tools reach the turn over the MCP bridge.
-    const common = [
-      "--json",
-      "--skip-git-repo-check",
-      ...SANDBOX_ARGS,
-      ...effortArgs(req.effort),
-      ...mcpConfigArgs(req.bridge),
-    ];
-    if (req.model) common.push("-m", req.model);
-
-    // The prompt goes through stdin (positional `-`), never argv. Two reasons:
-    // (1) a bare positional lets a message starting with `-` inject codex flags
-    //     — e.g. `-c mcp_servers.*.command=<binary>`. `codex exec -` /
-    //     `codex exec resume <id> -` read instructions from stdin (documented),
-    //     so message content can never be parsed as an option.
-    // (2) a post-restart turn concatenates system + full transcript + prompt;
-    //     as one argv string that blows past the ~128KB Linux arg limit (E2BIG).
-    //     stdin has no such cap.
-    let args: string[];
-    let stdin: string;
-    if (req.resumeSessionId) {
-      // Resume: no system, no transcript. Session id is a positional; the
-      // prompt is stdin via the trailing `-`.
-      args = ["exec", "resume", req.resumeSessionId, ...common, "-"];
-      stdin = req.prompt;
-    } else {
-      // Fresh: Codex has no system-prompt flag, so prepend system (+ transcript)
-      // to the prompt. Injected on fresh sessions only, all through stdin.
-      const parts = [req.system, req.priorTranscript, req.prompt].filter(
-        (p): p is string => typeof p === "string" && p.length > 0,
-      );
-      args = ["exec", ...common, "-"];
-      stdin = parts.join("\n\n");
-    }
-
     try {
-      const parsed = await runCodex({
-        command: bin,
-        args,
-        stdin,
-        signal: req.signal,
-        onTextDelta: req.onTextDelta,
+      const codex = new Codex({
+        codexPathOverride: bin,
+        config: {
+          mcp_servers: {
+            [OLLE_MCP_SERVER_NAME]: {
+              command: req.bridge.command,
+              args: req.bridge.args,
+            },
+          },
+        },
       });
-      return toResult(parsed);
+
+      const threadOptions = {
+        model: req.model || defaultModel,
+        sandboxMode: "read-only" as const,
+        approvalPolicy: "never" as const,
+        skipGitRepoCheck: true,
+        modelReasoningEffort: mapEffort(req.effort),
+      };
+
+      const thread = req.resumeSessionId
+        ? codex.resumeThread(req.resumeSessionId, threadOptions)
+        : codex.startThread(threadOptions);
+
+      let promptInput: string;
+      if (req.resumeSessionId) {
+        promptInput = req.prompt;
+      } else {
+        const parts = [req.system, req.priorTranscript, req.prompt].filter(
+          (p): p is string => typeof p === "string" && p.length > 0,
+        );
+        promptInput = parts.join("\n\n");
+      }
+
+      const streamed = await thread.runStreamed(promptInput, { signal: req.signal });
+
+      let text = "";
+      let usage = zeroUsage();
+      let sessionId: string | undefined = thread.id ?? req.resumeSessionId;
+      let turnFailed = false;
+      let errorText: string | undefined;
+
+      for await (const ev of streamed.events) {
+        if (ev.type === "thread.started") {
+          sessionId = ev.thread_id;
+        } else if (ev.type === "item.completed" && ev.item.type === "agent_message") {
+          text += ev.item.text;
+          req.onTextDelta?.(ev.item.text);
+        } else if (ev.type === "turn.completed") {
+          if (ev.usage) usage = mapUsage(ev.usage);
+        } else if (ev.type === "turn.failed") {
+          turnFailed = true;
+          errorText = ev.error?.message || "codex turn failed";
+        } else if (ev.type === "error") {
+          turnFailed = true;
+          errorText = ev.message || "codex error";
+        }
+      }
+
+      if (turnFailed) {
+        const haystack = errorText ?? text;
+        const code = classifyError(haystack);
+        const loginHint = code === "auth_required" ? "run: codex login" : undefined;
+        return {
+          text,
+          usage,
+          sessionId,
+          stopReason: "error",
+          error: {
+            code,
+            message: errorText || "codex turn failed",
+            loginHint,
+          },
+        };
+      }
+
+      return {
+        text,
+        usage,
+        sessionId,
+        stopReason: "end_turn",
+      };
     } catch (err) {
       if (err instanceof SpawnError) {
         if (err.kind === "aborted") throw err;
@@ -324,67 +264,59 @@ export function createCodexCliBrain(
           error: { code: classifySpawnError(err), message: err.message },
         };
       }
-      throw err;
-    }
-  }
-
-  function toResult(parsed: ParsedTurn): CliTurnResult {
-    if (turnFailed(parsed)) {
-      const haystack = `${parsed.errorText ?? ""}\n${parsed.stderrText}\n${parsed.raw}`;
-      const code = classifyError(haystack);
-      const loginHint = code === "auth_required" ? "run: codex login" : undefined;
+      const msg = err instanceof Error ? err.message : String(err);
+      const code = classifyError(msg);
       return {
-        text: parsed.text,
-        usage: parsed.usage,
-        sessionId: parsed.sessionId,
+        text: "",
+        usage: zeroUsage(),
         stopReason: "error",
-        error: {
-          code,
-          message: parsed.errorText || parsed.stderrText.trim() || "codex turn failed",
-          loginHint,
-        },
+        error: { code, message: msg },
       };
     }
-
-    return {
-      text: parsed.text,
-      usage: parsed.usage,
-      sessionId: parsed.sessionId,
-      stopReason: "end_turn",
-    };
   }
 
   async function oneShot(req: OneShotRequest): Promise<OneShotResult> {
     const bin = resolve();
-    if (!bin) throw new Error("codex CLI not found");
+    if (!bin) throw new Error("codex SDK binary not found");
+
+    const codex = new Codex({ codexPathOverride: bin });
+    const thread = codex.startThread({
+      model: req.model || defaultModel,
+      sandboxMode: "read-only",
+      approvalPolicy: "never",
+      skipGitRepoCheck: true,
+    });
+
     const parts = [req.system, req.prompt].filter(
       (p): p is string => typeof p === "string" && p.length > 0,
     );
-    const args = [
-      "exec",
-      "--json",
-      "--skip-git-repo-check",
-      ...SANDBOX_ARGS,
-    ];
-    if (req.model) args.push("-m", req.model);
-    args.push("-"); // prompt via stdin, never argv (injection + E2BIG safe)
-    const parsed = await runCodex({
-      command: bin,
-      args,
-      stdin: parts.join("\n\n"),
-      signal: req.signal,
-    });
-    // A dead backend (auth-lost/quota) yields empty text + no turn.completed;
-    // returning that as a success makes the model-switch probe "pass" against a
-    // logged-out CLI. Throw so callers (probe, shim) treat it as failure.
-    if (turnFailed(parsed)) {
-      throw new Error(
-        parsed.errorText ||
-          parsed.stderrText.trim() ||
-          `codex one-shot failed (exit ${parsed.code ?? "?"})`,
-      );
+
+    const streamed = await thread.runStreamed(parts.join("\n\n"), { signal: req.signal });
+
+    let text = "";
+    let usage = zeroUsage();
+    let turnFailed = false;
+    let errorText: string | undefined;
+
+    for await (const ev of streamed.events) {
+      if (ev.type === "item.completed" && ev.item.type === "agent_message") {
+        text += ev.item.text;
+      } else if (ev.type === "turn.completed") {
+        if (ev.usage) usage = mapUsage(ev.usage);
+      } else if (ev.type === "turn.failed") {
+        turnFailed = true;
+        errorText = ev.error?.message || "codex one-shot failed";
+      } else if (ev.type === "error") {
+        turnFailed = true;
+        errorText = ev.message || "codex error";
+      }
     }
-    return { text: parsed.text, usage: parsed.usage };
+
+    if (turnFailed) {
+      throw new Error(errorText || "codex one-shot failed");
+    }
+
+    return { text, usage };
   }
 
   return { provider: PROVIDER, defaultModel, probe, runTurn, oneShot };

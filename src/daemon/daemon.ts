@@ -303,12 +303,15 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
   // What runs when the agent hasn't chosen (or the choice was clamped):
   // the live backend's own default, falling back to the persisted file
   // only when no backend is up at all.
-  const backendDefaultModel = (): string =>
-    router
+  const backendDefaultModel = (): string => {
+    const savedModel = readDefaultModel(paths.defaultModelFile, "");
+    if (savedModel) return savedModel;
+    return router
       ? router.defaultModel
       : activeCliBrain
         ? activeCliBrain.defaultModel
         : readDefaultModel(paths.defaultModelFile);
+  };
   // The model the next NEW thread for `agentId` will actually run — the
   // number every display surface reports.
   const effectiveModelFor = (agentId: string): string =>
@@ -487,7 +490,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
       // ── CLI ladder ── probe claude then codex (or the test override).
       const candidates: CliBrain[] = opts.cliBrainOverride
         ? [opts.cliBrainOverride]
-        : [createClaudeCliBrain(), createCodexCliBrain()];
+        : [createCodexCliBrain(), createClaudeCliBrain()];
       const tried: string[] = [];
       for (const brain of candidates) {
         let probe;

@@ -26,6 +26,9 @@ interface ModelCaps {
 }
 
 const CAPS: Record<string, ModelCaps> = {
+  // OpenAI gpt-5.6 / gpt-5.6-sol (Codex / OpenAI high thinking)
+  "gpt-5.6-sol": { efforts: EFFORT_ORDER, maxOutputTokens: 64_000, contextWindow: 200_000 },
+  "gpt-5.6": { efforts: EFFORT_ORDER, maxOutputTokens: 64_000, contextWindow: 200_000 },
   // Opus tier (Opus 5 and 4.x): full effort range, 64k output, 200k window.
   "claude-opus-5": { efforts: EFFORT_ORDER, maxOutputTokens: 64_000, contextWindow: 200_000 },
   "claude-opus-4-8": { efforts: EFFORT_ORDER, maxOutputTokens: 64_000, contextWindow: 200_000 },

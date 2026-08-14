@@ -199,8 +199,13 @@ async function cmdBudget(args: string[]): Promise<void> {
 }
 
 async function cmdModel(args: string[]): Promise<void> {
-  // `olle model` → print the current default.
-  // `olle model <name>` → set the default; daemon swaps live if up.
+  // `olle model` → interactive Ink menu (if TTY) or print default model.
+  // `olle model <name>` → set default model.
+  if (args.length === 0 && process.stdout.isTTY && process.env.NO_COLOR == null) {
+    const { runInkModelMenu } = await import("./model-ink/render.tsx");
+    await runInkModelMenu();
+    return;
+  }
   const paths = resolvePaths();
   await withIpc(paths.socketFile, async (client) => {
     const opts = renderOpts();

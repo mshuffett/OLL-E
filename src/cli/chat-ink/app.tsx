@@ -19,6 +19,7 @@ import { ScrollbackItem, TrayList, type ScrollbackEntry } from "./message.tsx";
 import { theme } from "./theme.ts";
 import { InputFrame, StatusLine, type BarState } from "./input-bar.tsx";
 import { StatusFooter } from "./status-footer.tsx";
+import { ModelMenuApp } from "../model-ink/app.tsx";
 import { mintEntryId, mintThreadId, mintToolId } from "./ids.ts";
 import {
   SLASH_COMMANDS,
@@ -335,6 +336,7 @@ export function ChatApp({ client: initialClient, socketFile, agentId, agentName,
   // is acceptable: it only re-runs <StatusLine> + <InputFrame> +
   // <StatusFooter>; <Static> doesn't replay committed scrollback.
   const [inputText, setInputText] = useState("");
+  const [showModelPicker, setShowModelPicker] = useState(false);
   const clientRef = useRef<IpcClient>(initialClient);
   const threadIdRef = useRef(state.threadId);
   const quitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -532,12 +534,7 @@ export function ChatApp({ client: initialClient, socketFile, agentId, agentName,
       }
       return;
     }
-    try {
-      const r = await client.call<{ model: string }>("model.get");
-      dispatch({ type: "note", text: `current model: ${r.model || "(unset)"}` });
-    } catch (e) {
-      dispatch({ type: "error", text: `model get: ${(e as Error).message}` });
-    }
+    setShowModelPicker(true);
   }
 
   async function runInbox(arg: string, client: IpcClient): Promise<void> {
@@ -643,25 +640,46 @@ export function ChatApp({ client: initialClient, socketFile, agentId, agentName,
         </Box>
       )}
       {state.tray.length > 0 && <TrayList items={state.tray} />}
-      <Box marginTop={1} flexDirection="column">
-        <StatusLine state={barState} quitArmed={quitArmed} input={inputText} />
-        <InputFrame
-          state={barState}
-          inputKey={inputKey}
-          placeholder={placeholder}
-          suggestions={suggestions}
-          onChange={setInputText}
-          onSubmit={onSubmit}
-        />
-        <StatusFooter
-          agentName={agentName}
-          model={state.model}
-          effort={initialEffort}
-          inboxOpen={state.inboxOpen}
-          totalUsdMicros={state.totalUsdMicros}
-          contextTokens={state.contextTokens}
-        />
-      </Box>
+      {showModelPicker ? (
+        <Box marginTop={1}>
+          <ModelMenuApp
+            client={clientRef.current}
+            currentModel={state.model}
+            onSelect={(newModel) => {
+              clientRef.current
+                .call<{ model: string }>("model.set", { model: newModel })
+                .then((r) => {
+                  dispatch({ type: "model-changed", model: r.model });
+                  dispatch({ type: "note", text: `default model → ${r.model}` });
+                })
+                .catch((e) => {
+                  dispatch({ type: "error", text: `model set: ${(e as Error).message}` });
+                });
+            }}
+            onClose={() => setShowModelPicker(false)}
+          />
+        </Box>
+      ) : (
+        <Box marginTop={1} flexDirection="column">
+          <StatusLine state={barState} quitArmed={quitArmed} input={inputText} />
+          <InputFrame
+            state={barState}
+            inputKey={inputKey}
+            placeholder={placeholder}
+            suggestions={suggestions}
+            onChange={setInputText}
+            onSubmit={onSubmit}
+          />
+          <StatusFooter
+            agentName={agentName}
+            model={state.model}
+            effort={initialEffort}
+            inboxOpen={state.inboxOpen}
+            totalUsdMicros={state.totalUsdMicros}
+            contextTokens={state.contextTokens}
+          />
+        </Box>
+      )}
     </Box>
   );
 }
